@@ -13,6 +13,9 @@ on:
       - sample-docker-compose.source.yaml
       - src/**
       - pyproject.toml
+      - uv.lock
+      - MANIFEST.in
+      - README.md
 
 concurrency:
   group: docker-validate-${{ github.workflow }}-${{ github.ref }}
@@ -79,3 +82,25 @@ jobs:
 
       - name: Verify arm64 runtime under QEMU
         run: docker run --rm --platform linux/arm64 matrix-biblebot:validate-arm64 biblebot --version
+
+      - name: Validate Compose and Makefile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BIBLEBOT_HOST_HOME="$(mktemp -d)"
+          export BIBLEBOT_UID="$(id -u)" BIBLEBOT_GID="$(id -g)"
+          docker tag matrix-biblebot:validate ghcr.io/jeremiah-k/matrix-biblebot:latest
+          docker compose -f sample-docker-compose.yaml run --rm --pull never biblebot biblebot config generate
+          test "$(stat -c %u "$BIBLEBOT_HOST_HOME/config.yaml")" = "$BIBLEBOT_UID"
+
+          make setup
+          docker compose -f docker-compose.yaml run --rm --pull never biblebot biblebot config check
+
+          make use-source
+          test "$(docker compose -f docker-compose.yaml -f docker-compose.source.yaml config --images)" = "matrix-biblebot:local"
+          docker tag matrix-biblebot:validate matrix-biblebot:local
+          make config-check
+
+          make use-prebuilt
+          test ! -f docker-compose.source.yaml
+          test "$(docker compose -f docker-compose.yaml config --images)" = "ghcr.io/jeremiah-k/matrix-biblebot:latest"
