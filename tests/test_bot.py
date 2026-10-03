@@ -1837,13 +1837,8 @@ class TestMainFunction:
                 mock_bot.start.assert_called_once()
 
     @pytest.mark.asyncio
-    @patch.dict(
-        "os.environ",
-        {
-            "MATRIX_HOMESERVER": "https://matrix.org",
-            "MATRIX_USER_ID": "@testbot:matrix.org",
-        },
-    )  # Set required environment variables for legacy mode
+    @pytest.mark.parametrize("use_environment", [False, True])
+    @patch.dict("os.environ", {}, clear=True)
     @patch("biblebot.bot.load_credentials")
     @patch("biblebot.bot.get_store_dir")
     @patch("biblebot.bot.load_config")
@@ -1856,9 +1851,23 @@ class TestMainFunction:
         mock_load_creds,
         sample_config,
         tmp_path,
+        monkeypatch,
+        use_environment,
     ):
-        """Test main function with access token."""
-        # Setup mocks - keep E2EE enabled to test real functionality
+        """Legacy token startup uses the normalized configuration and environment overrides."""
+        expected_login = ("https://nested.example.org", "@nested:example.org")
+        sample_config["matrix"].update(
+            homeserver=expected_login[0], user=expected_login[1], e2ee={"enabled": False}
+        )
+        sample_config.update(
+            matrix_homeserver="https://legacy.example.org",
+            matrix_user="@legacy:example.org",
+        )
+        if use_environment:
+            expected_login = ("https://env.example.org", "@env:example.org")
+            monkeypatch.setenv("MATRIX_HOMESERVER", expected_login[0])
+            monkeypatch.setenv("MATRIX_USER_ID", expected_login[1])
+        # Legacy access tokens support unencrypted operation.
         mock_load_config.return_value = sample_config
         mock_load_env.return_value = (TEST_ACCESS_TOKEN, {"esv": "test_key"})
         mock_load_creds.return_value = None  # No saved credentials
@@ -1900,16 +1909,11 @@ class TestMainFunction:
                 mock_bot.close = AsyncMock()
                 mock_bot_class.return_value = mock_bot
 
-                # Test should complete without exceptions - this proves AsyncClient was created
                 await bot.main("test_config.yaml")
 
-                # The fact that main() completed successfully proves AsyncClient was created
-                # and the access token flow worked correctly. The coverage report confirms
-                # that lines 1037-1042 (AsyncClient creation) and 1067 (access token assignment)
-                # are reached, which is the core functionality we're testing.
-
-                # Verify the bot was started
-                mock_bot.start.assert_called_once()
+                assert mock_client_class.call_args.args == expected_login
+                assert mock_client.access_token == TEST_ACCESS_TOKEN
+                mock_bot.start.assert_awaited_once()
 
     @pytest.mark.asyncio
     @patch.dict("os.environ", {}, clear=True)  # Clear all environment variables
@@ -1920,6 +1924,7 @@ class TestMainFunction:
         self, mock_load_env, mock_load_config, mock_load_creds, sample_config
     ):
         """Test main function with no authentication."""
+        sample_config["matrix"]["e2ee"]["enabled"] = False
         # Setup mocks to simulate no authentication available
         mock_load_config.return_value = sample_config
         mock_load_env.return_value = (None, {"esv": "test_key"})  # No access token
@@ -1973,7 +1978,11 @@ class TestMainFunction:
 
         mock_load_config.return_value = e2ee_config
         mock_load_env.return_value = (TEST_ACCESS_TOKEN, {"esv": "test_key"})
-        mock_load_creds.return_value = None
+        from biblebot.auth import Credentials
+
+        mock_load_creds.return_value = Credentials(
+            TEST_HOMESERVER, TEST_USER_ID, TEST_ACCESS_TOKEN, TEST_DEVICE_ID
+        )
         mock_get_store.return_value = tmp_path / "store"
 
         # E2EE dependencies are mocked upfront in conftest.py
