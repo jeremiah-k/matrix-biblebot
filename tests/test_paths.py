@@ -391,7 +391,7 @@ Environment=PYTHONUNBUFFERED=1
     assert (
         f'ExecStart=/usr/bin/biblebot --config "{runtime_home}/config.yaml"' in service
     )
-    assert f'WorkingDirectory="{runtime_home}"' in service
+    assert f"WorkingDirectory={runtime_home}" in service
     assert f'Environment="BIBLEBOT_HOME={runtime_home}"' in service
     assert runtime_home.is_dir()
 
