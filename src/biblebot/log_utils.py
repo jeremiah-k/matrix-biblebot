@@ -157,11 +157,12 @@ def get_logger(name, *, force: bool = False):
         # Use Rich handler with colors and timestamps
         console_handler = RichHandler(
             rich_tracebacks=True,
+            tracebacks_show_locals=False,
             console=console,
             show_time=True,
             show_level=True,
             show_path=False,
-            markup=True,
+            markup=False,
             log_time_format="%Y-%m-%d %H:%M:%S",
             omit_repeated_times=False,
         )
@@ -183,24 +184,14 @@ def get_logger(name, *, force: bool = False):
         log_to_file = config.get("logging", {}).get("log_to_file", True)
 
     if log_to_file:
-        # Determine log file path
-        if config is not None and config.get("logging", {}).get("filename"):
-            raw = config["logging"]["filename"]
-            log_file = Path(os.path.expandvars(os.path.expanduser(raw)))
-        else:
-            # Default to standard log directory
-            log_file = get_log_dir() / "biblebot.log"
-
-        # Create log directory if it doesn't exist
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Store the log file path for later use
-        if name == APP_DISPLAY_NAME:
-            global log_file_path
-            log_file_path = str(log_file)
-
-        # Create a file handler for logging
         try:
+            if config is not None and config.get("logging", {}).get("filename"):
+                raw = config["logging"]["filename"]
+                log_file = Path(os.path.expandvars(os.path.expanduser(raw)))
+            else:
+                log_file = get_log_dir() / "biblebot.log"
+
+            log_file.parent.mkdir(parents=True, exist_ok=True)
             # Set up size-based log rotation
             max_bytes = DEFAULT_LOG_SIZE_MB * LOG_SIZE_BYTES_MULTIPLIER
             backup_count = DEFAULT_LOG_BACKUP_COUNT
@@ -257,11 +248,16 @@ def get_logger(name, *, force: bool = False):
                 )
             )
             logger.addHandler(file_handler)
+            if name == APP_DISPLAY_NAME:
+                global log_file_path
+                log_file_path = str(log_file)
 
-        except (OSError, PermissionError) as e:
-            # If file logging fails, continue with console only
+        except OSError as e:
             console.print(
-                f"[yellow]Warning: Could not create log file at {log_file}: {e}[/yellow]"
+                "Warning: File logging unavailable:",
+                str(e),
+                style="yellow",
+                markup=False,
             )
             # Log with logging.exception for diagnostics
             logging.getLogger(__name__).debug(
