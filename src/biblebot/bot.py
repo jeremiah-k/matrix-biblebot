@@ -38,6 +38,8 @@ from nio import (
     RoomMessageText,
 )
 
+from nio.responses import KeysUploadError, KeysUploadResponse, SyncError, SyncResponse
+
 from biblebot.auth import get_store_dir, load_credentials
 from biblebot.config import e2ee_enabled as config_e2ee_enabled
 from biblebot.config import load_config_file, normalize_config
@@ -117,6 +119,7 @@ from biblebot.rooms import (
     merge_resolved_entries,
     read_room_ids,
 )
+from biblebot.service import notify_systemd
 from biblebot.triggers import detect_trigger
 from biblebot.update_check import (
     perform_startup_update_check,
@@ -134,6 +137,10 @@ class MessageSendError(Exception):
     ``ErrorResponse`` rather than raising; transport-level failures such as
     dropped connections surface as exceptions and are wrapped in this type.
     """
+
+
+class MatrixAuthenticationError(RuntimeError):
+    """The homeserver rejected the bot's session."""
 
 
 # Load config
@@ -270,6 +277,9 @@ class BibleBot:
         self.client: BotClient = client  # Injected client (AsyncClient or test double)
         self.api_keys: Any = {}  # Will be set in main()
         self._room_id_set: set[str] = set()
+        self.ready = asyncio.Event()
+        self._has_synced = False
+        self._keys_ready = True
         self.http_session: aiohttp.ClientSession | None = (
             None  # set in start(), closed in close()
         )
@@ -371,6 +381,7 @@ class BibleBot:
             mock_client.user_id = None
             mock_client.device_id = None
             mock_client.rooms = {}
+            mock_client.should_upload_keys = False
             test_client: BotClient = mock_client
         else:
             test_client = client
@@ -482,86 +493,98 @@ class BibleBot:
             await self.join_matrix_room(room_id)
 
     async def start(self):
-        """
-        Start the bot: perform startup tasks and enter the continuous Matrix sync loop.
-
-        Sets self.start_time (epoch ms), ensures an aiohttp session exists, resolves configured room aliases,
-        builds the internal room ID set, and attempts to join all configured rooms. Performs an initial full-state
-        sync (with a guarded recovery attempt for a known one_time_key_counts validation condition) and then
-        hands control to the client's long-running sync_forever loop to process events.
-
-        Side effects:
-        - Updates self.start_time.
-        - May create and store an aiohttp.ClientSession in self.http_session.
-        - May join Matrix rooms and send network requests via the Matrix client.
-
-        Exceptions:
-        - asyncio.CancelledError is re-raised to preserve cancellation semantics.
-        - aiohttp.ClientError (or subclasses) raised while creating the HTTP session may propagate.
-
-        Returns:
-        - None; this coroutine only returns when the client's sync loop ends or is cancelled.
-        """
-        # Store bot start time in epoch milliseconds to compare with event.server_timestamp
+        """Join configured rooms and run Matrix sync until stopped or cancelled."""
         self.start_time = int(time.time() * 1000)
         logger.info("Initializing BibleBot...")
-
-        # Initialize HTTP session for connection pooling and API requests
-        # This is created here (rather than in __init__) because aiohttp sessions
-        # must be created within an async context and after the event loop is running
+        notify_systemd("STATUS=Waiting for Matrix sync")
         if self.http_session is None:
-            try:
-                self.http_session = aiohttp.ClientSession(
-                    timeout=aiohttp.ClientTimeout(total=API_REQUEST_TIMEOUT_SEC)
-                )
-            except aiohttp.ClientError:
-                logger.exception("Failed to create HTTP session")
-                raise
-        await self.resolve_aliases()  # Support for aliases in config
+            self.http_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=API_REQUEST_TIMEOUT_SEC)
+            )
+
+        await self.resolve_aliases()
         self._room_id_set = {
             room for room in read_room_ids(self.config) if not is_alias(room)
         }
-        await self.ensure_joined_rooms()  # Ensure bot is in all configured rooms
+        await self.ensure_joined_rooms()
 
-        logger.info("Performing initial sync...")
+        # nio performs the first sync and uploads device keys if required.
+        self._keys_ready = (
+            not config_e2ee_enabled(self.config) or not self.client.should_upload_keys
+        )
+        self.client.add_response_callback(
+            self._on_matrix_response,
+            (SyncResponse, SyncError, KeysUploadResponse, KeysUploadError),
+        )
         try:
-            await self.client.sync(timeout=SYNC_TIMEOUT_MS, full_state=True)
-            logger.info("Initial sync complete.")
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # Check if this is the one_time_key_counts validation error
-            error_msg = str(e)
-            if "one_time_key_counts" in error_msg and "required property" in error_msg:
-                logger.warning(
-                    "⚠️  Matrix server did not provide device_one_time_keys_count in sync response. "
-                    "This is normal for some servers when no one-time keys exist. "
-                    "Continuing without E2EE validation."
-                )
-                # Try sync again with a timeout to see if it recovers
+            while True:
                 try:
-                    await asyncio.sleep(1)  # Brief pause
-                    await self.client.sync(timeout=SYNC_TIMEOUT_MS, full_state=False)
-                    logger.info("Recovery sync complete.")
-                except asyncio.CancelledError:
-                    raise
-                except Exception as recovery_error:
-                    logger.warning(f"Recovery sync also failed: {recovery_error}")
-                    logger.info("Continuing with bot startup despite sync issues...")
-            else:
-                logger.exception("Error during initial sync")
-                # We'll log and continue, as sync_forever might recover.
+                    await self.client.sync_forever(
+                        timeout=SYNC_TIMEOUT_MS, full_state=True
+                    )
+                    return
+                except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as exc:
+                    self._has_synced = False
+                    self._update_readiness()
+                    logger.warning("Matrix sync connection interrupted: %s", exc)
+                    await asyncio.sleep(DEFAULT_RETRY_AFTER_MS / 1000)
+        finally:
+            self._has_synced = False
+            self.ready.clear()
 
-        logger.info("Starting bot event processing loop...")
-        while True:
-            try:
-                await self.client.sync_forever(
-                    timeout=SYNC_TIMEOUT_MS, loop_sleep_time=DEFAULT_RETRY_AFTER_MS
+    async def _on_matrix_response(self, response):
+        """Use actual sync and key-upload outcomes to track Matrix readiness."""
+        if isinstance(response, SyncResponse):
+            self._has_synced = True
+        elif isinstance(response, KeysUploadResponse):
+            self._keys_ready = True
+            logger.info("Matrix encryption keys uploaded")
+        elif isinstance(response, (SyncError, KeysUploadError)):
+            if isinstance(response, SyncError):
+                self._has_synced = False
+                operation = "sync"
+            else:
+                self._keys_ready = False
+                operation = "key upload"
+            self._update_readiness()
+
+            transport_status = getattr(
+                getattr(response, "transport_response", None), "status", None
+            )
+            if (
+                response.status_code
+                in (401, "M_UNKNOWN_TOKEN", "M_MISSING_TOKEN", "M_USER_LOCKED")
+                or transport_status == 401
+            ):
+                notify_systemd("STATUS=Matrix session rejected")
+                raise MatrixAuthenticationError(
+                    f"Matrix {operation} rejected the session. Check the account and "
+                    "run 'biblebot auth login' or replace MATRIX_ACCESS_TOKEN."
                 )
-                return
-            except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as exc:
-                logger.warning("Matrix sync connection interrupted: %s", exc)
-                await asyncio.sleep(DEFAULT_RETRY_AFTER_MS / 1000)
+            logger.warning("Matrix %s failed: %s", operation, response)
+            delay = (
+                response_retry_delay_seconds(response, attempt=0)
+                if is_rate_limit_response(response)
+                else DEFAULT_RETRY_AFTER_MS / 1000
+            )
+            await asyncio.sleep(delay)
+            return
+        self._update_readiness()
+
+    def _update_readiness(self):
+        ready = self._has_synced and self._keys_ready
+        if ready and not self.ready.is_set():
+            self.ready.set()
+            logger.info("Matrix connection ready")
+            notify_systemd("READY=1\nSTATUS=Matrix connection ready")
+        elif not ready:
+            self.ready.clear()
+            status = (
+                "Waiting for Matrix sync"
+                if not self._has_synced
+                else "Waiting for Matrix encryption keys"
+            )
+            notify_systemd(f"STATUS={status}")
 
     async def close(self):
         """
@@ -1029,7 +1052,7 @@ async def main(
     """
     Start and run the BibleBot: load configuration and environment, create and configure the Matrix client and BibleBot instance, register event handlers, perform startup checks, and run the bot's main sync loop until shutdown.
 
-    If `config` is None, the YAML configuration at `config_path` is loaded and validated. If `config` is provided, it is copied, normalized, and validated; `config_path` is still consulted for environment- and key-resolution. The routine establishes authentication (modern credentials flow when available, otherwise a legacy access-token/homeserver/user flow), configures optional end-to-end encryption (E2EE) and key upload, wires API keys into the bot, registers Matrix event callbacks, runs a non-fatal startup update check, and starts the bot. On termination it attempts orderly cleanup of bot resources and the Matrix client.
+    If `config` is None, the YAML configuration at `config_path` is loaded and validated. If `config` is provided, it is copied, normalized, and validated; `config_path` is still consulted for environment- and key-resolution. The routine establishes authentication (modern credentials flow when available, otherwise a legacy access-token/homeserver/user flow), configures optional end-to-end encryption (E2EE), wires API keys into the bot, registers Matrix event callbacks, runs a non-fatal startup update check, and starts the bot. On termination it attempts orderly cleanup of bot resources and the Matrix client.
 
     Parameters:
         config_path (str): Path used to load configuration when `config` is not provided and for environment/key resolution when `config` is provided.
@@ -1159,21 +1182,6 @@ async def main(
                 logger.error(ERROR_NO_CREDENTIALS_AND_TOKEN)
                 logger.error(ERROR_AUTH_INSTRUCTIONS)
                 raise RuntimeError("No credentials or access token found")
-
-        # If E2EE is enabled, ensure keys are uploaded
-        if e2ee_enabled:
-            try:
-                if client.should_upload_keys:
-                    logger.info("Uploading encryption keys...")
-                    await client.keys_upload()
-                    logger.info("Encryption keys uploaded")
-            except (
-                LocalProtocolError,
-                RemoteProtocolError,
-                RemoteTransportError,
-                aiohttp.ClientError,
-            ):
-                logger.exception("Failed to upload E2EE keys")
 
         # Register event handlers
         logger.debug("Registering event handlers")

@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 # The biblebot binary can be installed via pipx or pip
 ExecStart=%h/.local/bin/biblebot --config %h/.config/matrix-biblebot/config.yaml
 WorkingDirectory=%h/.config/matrix-biblebot

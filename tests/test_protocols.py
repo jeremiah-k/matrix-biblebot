@@ -13,6 +13,10 @@ class _FakeClient:
     user_id: str | None = "@bot:example.org"
     device_id: str | None = "DEVICE"
     rooms: dict[str, object] = {}
+    should_upload_keys: bool = False
+
+    def add_response_callback(self, callback, cb_filter):
+        pass
 
     async def room_resolve_alias(self, room_alias: str) -> object:
         return None
@@ -70,12 +74,14 @@ def test_bot_client_protocol_lists_required_attributes():
     assert "user_id" in annotations
     assert "device_id" in annotations
     assert "rooms" in annotations
+    assert "should_upload_keys" in annotations
 
 
 def test_bot_client_protocol_lists_required_methods():
     """BotClient must declare every method the bot calls on the client."""
     methods = {name for name in dir(BotClient) if not name.startswith("_")}
     required = {
+        "add_response_callback",
         "room_resolve_alias",
         "join",
         "sync",
@@ -112,9 +118,9 @@ def test_async_methods_actually_coroutine():
         "close",
     ):
         method = getattr(BotClient, name)
-        assert inspect.iscoroutinefunction(
-            method
-        ), f"BotClient.{name} must be declared async, got {method!r}"
+        assert inspect.iscoroutinefunction(method), (
+            f"BotClient.{name} must be declared async, got {method!r}"
+        )
 
 
 def test_bot_client_is_runtime_checkable():

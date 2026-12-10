@@ -88,6 +88,7 @@ def test_render_adds_missing_service_settings(tmp_path: Path):
 
     assert "ExecStart=/usr/bin/biblebot --config /srv/biblebot/config.yaml" in rendered
     assert "WorkingDirectory=/srv/biblebot" in rendered
+    assert "Type=notify" in rendered
 
 
 def test_render_preserves_literal_backslashes_and_environment_dollars(tmp_path):
@@ -160,3 +161,21 @@ def test_service_update_detects_removed_runtime_environment(monkeypatch, tmp_pat
     assert "XDG_STATE_HOME=" not in installed
     assert "Environment=PYTHONUNBUFFERED=1" in installed
     assert not setup_utils.service_needs_update()[0]
+
+
+def test_notify_systemd_delivers_readiness_to_unix_socket(monkeypatch):
+    import socket
+    from unittest.mock import MagicMock
+
+    from biblebot.service import notify_systemd
+
+    socket_factory = MagicMock()
+    monkeypatch.setattr(socket, "socket", socket_factory)
+    monkeypatch.setenv("NOTIFY_SOCKET", "@systemd-notify")
+    notify_systemd("READY=1\nSTATUS=Matrix connection ready")
+
+    socket_factory.assert_called_once_with(socket.AF_UNIX, socket.SOCK_DGRAM)
+    sock = socket_factory.return_value.__enter__.return_value
+    sock.sendto.assert_called_once_with(
+        b"READY=1\nSTATUS=Matrix connection ready", "\0systemd-notify"
+    )

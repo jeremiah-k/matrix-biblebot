@@ -227,7 +227,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 # The biblebot binary can be installed via pipx or pip
 ExecStart=%h/.local/bin/biblebot --config %h/.config/matrix-biblebot/config.yaml
 WorkingDirectory=%h/.config/matrix-biblebot
@@ -414,6 +414,7 @@ def service_needs_update():
 
     expected = render_service_unit("[Service]\n", _service_plan(executable_path))
     managed_prefixes = (
+        "Type=",
         "ExecStart=",
         "WorkingDirectory=",
         *(

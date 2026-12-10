@@ -1,8 +1,11 @@
-"""Pure planning and rendering for the BibleBot systemd user service."""
+"""Systemd service planning, rendering, and readiness notification."""
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +23,22 @@ class ServicePlan:
     environment: tuple[tuple[str, str], ...] = ()
     preserve_specifiers: bool = False
     description: str = SERVICE_DESCRIPTION
+
+
+def notify_systemd(status: str) -> None:
+    """Send a readiness or status datagram when launched by systemd."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    # Linux systemd denotes abstract UNIX sockets with an initial @.
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(status.encode(), address)
+    except OSError:
+        logging.getLogger(__name__).warning("Could not notify systemd", exc_info=True)
 
 
 def quote_systemd_value(
@@ -92,6 +111,7 @@ def render_service_unit(template: str, plan: ServicePlan) -> str:
             ),
         ]
     )
+    content = _replace_or_add_setting(content, "Type", "notify")
     content = _replace_or_add_setting(content, "ExecStart", exec_start)
     # WorkingDirectory consumes a literal path with specifier expansion.
     working_directory = plan.working_directory

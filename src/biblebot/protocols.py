@@ -9,6 +9,7 @@ method-name typos through the type checker.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -24,6 +25,13 @@ class BotClient(Protocol):
     user_id: str | None
     device_id: str | None
     rooms: dict[str, Any]
+    should_upload_keys: bool
+
+    def add_response_callback(
+        self,
+        callback: Callable[[Any], Awaitable[None]],
+        cb_filter: tuple[type, ...],
+    ) -> None: ...
 
     async def room_resolve_alias(self, room_alias: str) -> Any: ...
 

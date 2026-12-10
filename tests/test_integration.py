@@ -99,7 +99,6 @@ api_keys:
                 with patch.object(
                     auth, "E2EE_STORE_DIR", temp_workspace / "e2ee-store"
                 ):
-
                     # Test saving credentials
                     creds = auth.Credentials(
                         homeserver="https://matrix.org",
@@ -272,8 +271,9 @@ class TestErrorScenarios:
     def test_file_permission_errors(self, tmp_path):
         """Test handling of file permission errors."""
         # Mock tempfile.NamedTemporaryFile to raise PermissionError
-        with patch("tempfile.NamedTemporaryFile") as mock_temp, patch.object(
-            auth, "CREDENTIALS_FILE", tmp_path / "credentials.json"
+        with (
+            patch("tempfile.NamedTemporaryFile") as mock_temp,
+            patch.object(auth, "CREDENTIALS_FILE", tmp_path / "credentials.json"),
         ):
             mock_temp.side_effect = PermissionError("Permission denied")
 
@@ -301,17 +301,21 @@ class TestErrorScenarios:
             mock_client = AsyncMock()
             mock_client_class.return_value = mock_client
 
-            # Test sync error handling
-            mock_client.sync.side_effect = Exception("Sync failed")
+            # A transport failure pauses the loop before it reconnects.
+            mock_client.add_response_callback = MagicMock()
+            mock_client.sync_forever.side_effect = [
+                TimeoutError("Connection timed out"),
+                None,
+            ]
 
             bot_instance = bot.BibleBot(sample_config, client=MagicMock())
             bot_instance.client = mock_client
             bot_instance.start_time = 1000
 
-            # The bot should handle sync errors gracefully and continue to sync_forever
+            # The bot should reconnect after a transient transport failure.
             try:
                 await bot_instance.start()
-                mock_client.sync_forever.assert_awaited_once()
+                assert mock_client.sync_forever.await_count == 2
             finally:
                 await bot_instance.close()
 
@@ -547,7 +551,6 @@ class TestErrorPropagationIntegration:
         with patch(
             "biblebot.passages.make_api_request", new=AsyncMock(return_value=None)
         ):
-
             # Test error propagation - should raise PassageNotFound
             from biblebot.bot import PassageNotFound
 

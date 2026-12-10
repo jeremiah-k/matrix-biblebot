@@ -2025,11 +2025,10 @@ class TestMainFunction:
 
                     await bot.main("test_config.yaml")
 
-                    # Should upload keys
-                    mock_client.keys_upload.assert_called_once()
-
-                    # Should register E2EE callback
-                    mock_client.add_event_callback.assert_called()
+                    # Runtime sync handles key upload after E2EE callbacks are wired.
+                    mock_client.add_event_callback.assert_any_call(
+                        mock_bot.on_decryption_failure, bot.MegolmEvent
+                    )
 
                     # Should start the bot
                     mock_bot.start.assert_called_once()

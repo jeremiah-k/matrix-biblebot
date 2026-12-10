@@ -299,6 +299,15 @@ Run installation again after moving runtime directories or changing the
 Python environment. The install command returns a failure status if setup
 cannot complete.
 
+The systemd service waits for a successful Matrix sync and any required
+encryption key upload before reporting startup complete. Run
+`biblebot service install` to refresh an installed unit. Check
+`systemctl --user status biblebot` for the current Matrix status and
+`journalctl --user -u biblebot` for sync or key-upload failures. If Matrix
+rejects the session, reauthenticate with `biblebot auth login` or replace
+the legacy access token. Outside systemd, the bot logs `Matrix connection ready`
+when the same conditions are met.
+
 ### Directory Permissions
 
 The bot automatically sets secure permissions:
