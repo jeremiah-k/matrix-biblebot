@@ -65,12 +65,11 @@ The development branch (#118) configures CI for locked uv on Python 3.12–3.14,
 
 ## Review and operational limits
 
-Unit tests use mocked Matrix clients. Package and container smoke checks exercise imports, entry points, bundled assets, and crypto availability; they do not prove delivery against a real homeserver. Live encrypted-room exchange and cross-signing require a dedicated account and must be checked before deploying provider changes.
+Unit tests use mocked Matrix clients. Package and container smoke checks exercise imports, entry points, bundled assets, and crypto availability. The [disposable Synapse scenario](../DEVELOPMENT.md#test-encrypted-matrix-delivery) verifies encrypted exchange, alias resolution, store reuse after restart, and revoked-session handling with the real provider. Validate cross-signing with a dedicated account before deploying provider changes.
 
 The broad synthetic pattern tests remain for compatibility. Replacing them requires deciding which operational scenarios deserve real integration fixtures; adding more synthetic tests would not establish those guarantees.
 
 ## Further work
 
-- Add a dedicated homeserver integration fixture for encrypted exchange, alias joining, retries, and cancellation using the real nio provider. Mock-only suites cannot establish these guarantees.
 - Replace synthetic pattern tests gradually with observed application scenarios. Keep focused regressions for the shared configuration, passage, room, and resource ownership contracts.
 - Consider extracting the message delivery orchestration from the large bot module when additional behavior requires it. The shared configuration/room/formatting seams provide a smaller surface for that work; a speculative framework is unnecessary.

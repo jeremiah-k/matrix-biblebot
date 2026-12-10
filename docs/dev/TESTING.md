@@ -29,6 +29,11 @@ that distributions contain the entry point and packaged assets, and that the
 container can import its crypto provider. A real Matrix round trip needs a
 dedicated bot account and encrypted test room.
 
+CI also verifies encrypted delivery, v12 alias handling, restart with the
+same store, and session revocation against a disposable Synapse homeserver.
+Run the [encrypted Matrix scenario](../DEVELOPMENT.md#test-encrypted-matrix-delivery)
+when changing Matrix startup or delivery behavior.
+
 ## Matrix client doubles
 
 Use a regular mock for synchronous methods and an async mock for coroutines:

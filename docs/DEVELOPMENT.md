@@ -47,6 +47,21 @@ Markdown, YAML, Docker, Python, and workflow checks:
 .trunk/trunk fmt
 ```
 
+## Test encrypted Matrix delivery
+
+With Docker available, run the same isolated homeserver scenario as CI.
+
+```bash
+uv sync --locked --extra e2e
+./scripts/test_matrix_integration.sh
+```
+
+The runner starts Synapse on a temporary loopback port, creates disposable
+accounts, and verifies an encrypted request and reply in an aliased Matrix v12
+room. It restarts BibleBot with the same credentials and store and verifies a
+second exchange, then verifies startup fails when the session is revoked. The container and temporary state are removed on exit. Passage
+text is supplied locally so the scenario can run without a Bible API account.
+
 ## Change dependencies
 
 Runtime dependencies and public extras live in `pyproject.toml`. Build and

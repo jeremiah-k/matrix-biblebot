@@ -85,6 +85,24 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           report_type: test_results
 
+  matrix-integration:
+    name: Encrypted Matrix round trip
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: 0.12.23
+          enable-cache: true
+      - name: Install Matrix encryption dependencies
+        run: uv sync --locked --no-dev --extra e2e
+      - name: Verify encrypted delivery and restart against Synapse
+        run: ./scripts/test_matrix_integration.sh
+
   package:
     name: Build distributions and smoke test pipx
     runs-on: ubuntu-latest

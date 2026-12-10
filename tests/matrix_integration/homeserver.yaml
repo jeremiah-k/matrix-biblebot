@@ -1,0 +1,18 @@
+server_name: biblebot.test
+pid_file: /data/homeserver.pid
+listeners:
+  - port: 8008
+    type: http
+    tls: false
+    resources:
+      - names: [client]
+        compress: false
+database:
+  name: sqlite3
+  args:
+    database: /data/homeserver.db
+signing_key_path: /data/biblebot.test.signing.key
+trusted_key_servers: []
+report_stats: false
+enable_registration: true
+enable_registration_without_verification: true
