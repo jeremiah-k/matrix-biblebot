@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 import math
 import random
+import time
+from email.utils import parsedate_to_datetime
 from typing import Final, Literal
 
 from biblebot.constants.matrix import DEFAULT_RETRY_AFTER_MS
@@ -50,8 +52,30 @@ def is_rate_limit_response(response: object) -> bool:
     markers = (
         getattr(response, "status_code", None),
         getattr(response, "errcode", None),
+        getattr(getattr(response, "transport_response", None), "status", None),
     )
     return _RATE_LIMIT_STATUS in markers or _RATE_LIMIT_ERRCODE in markers
+
+
+def _positive_delay(value: object) -> float:
+    try:
+        numeric = float(value) if isinstance(value, (str, int, float)) else 0.0
+    except (ValueError, OverflowError):
+        return 0.0
+    return numeric if math.isfinite(numeric) and numeric > 0 else 0.0
+
+
+def _retry_after_header_seconds(response: object) -> float:
+    transport = getattr(response, "transport_response", None)
+    headers = getattr(transport, "headers", {})
+    header = headers.get("Retry-After")
+    delay = _positive_delay(header)
+    if delay or not header:
+        return delay
+    try:
+        return max(0.0, parsedate_to_datetime(header).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0.0
 
 
 def response_retry_delay_seconds(
@@ -62,20 +86,20 @@ def response_retry_delay_seconds(
 ) -> float:
     """Compute bounded-jitter backoff for one retry of a rate-limited send.
 
-    Uses the server-provided ``retry_after_ms`` hint when present, falling
-    back to the configured default; grows exponentially with ``attempt``.
+    Uses a valid server hint as the minimum. Positive jitter spreads clients'
+    retries without sending them before that minimum.
     """
     if attempt < 0:
         raise ValueError("Retry attempt must be non-negative")
-    retry_ms = getattr(response, "retry_after_ms", None)
-    try:
-        retry_ms = float(retry_ms)
-    except (TypeError, ValueError, OverflowError):
-        retry_ms = DEFAULT_RETRY_AFTER_MS
-    if not math.isfinite(retry_ms) or retry_ms <= 0:
-        retry_ms = DEFAULT_RETRY_AFTER_MS
-    base_delay = retry_ms / 1000.0 * (2**attempt)
-    return base_delay * rng(0.8, 1.2)
+    base_delay = (
+        max(
+            _positive_delay(getattr(response, "retry_after_ms", None)) / 1000,
+            _retry_after_header_seconds(response),
+        )
+        or DEFAULT_RETRY_AFTER_MS / 1000
+    )
+    base_delay *= 2**attempt
+    return base_delay * rng(1.0, 1.2)
 
 
 def compose_final_chunk_bodies(

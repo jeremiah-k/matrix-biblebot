@@ -8,6 +8,7 @@ contract that the bot inspects returned responses rather than catching a
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -122,6 +123,51 @@ class TestSendMessageParts:
             with pytest.raises(MessageSendError):
                 await bot._send_message_parts("!room:x", ["Verse"], None)
 
+    async def test_split_messages_share_retries_and_reuse_transaction_ids(
+        self, monkeypatch
+    ):
+        bot = BibleBot(config={"matrix_room_ids": []}, client=MagicMock())
+        limited = _error("M_LIMIT_EXCEEDED")
+        bot.client.room_send = AsyncMock(
+            side_effect=[limited, limited, None, limited, None, limited]
+        )
+        monkeypatch.setattr(
+            "biblebot.bot.response_retry_delay_seconds", lambda *a, **kw: 0
+        )
+
+        assert (
+            await bot._send_message_parts("!room:x", ["One", "Two", "Three"], None)
+            is limited
+        )
+        tx_ids = [call.kwargs["tx_id"] for call in bot.client.room_send.await_args_list]
+        assert tx_ids[0] == tx_ids[1] == tx_ids[2]
+        assert tx_ids[3] == tx_ids[4]
+        assert len(set(tx_ids)) == 3
+
+    async def test_server_retry_hint_beyond_deadline_stops_delivery(self):
+        bot = BibleBot(config={"matrix_room_ids": []}, client=MagicMock())
+        limited = _error("M_LIMIT_EXCEEDED", retry_after_ms=60_000)
+        bot.client.room_send = AsyncMock(return_value=limited)
+
+        assert await bot._send_message_parts("!room:x", ["Verse"], None) is limited
+        bot.client.room_send.assert_awaited_once()
+
+    async def test_slow_provider_send_is_cancelled_at_delivery_deadline(
+        self, monkeypatch
+    ):
+        bot = BibleBot(config={"matrix_room_ids": []}, client=MagicMock())
+
+        async def stalled_send(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        bot.client.room_send = AsyncMock(side_effect=stalled_send)
+        monkeypatch.setattr("biblebot.bot.MATRIX_DELIVERY_TIMEOUT_SEC", 0.01)
+
+        with pytest.raises(MessageSendError) as error:
+            await bot._send_message_parts("!room:x", ["Verse"], None)
+        assert isinstance(error.value.__cause__, TimeoutError)
+        bot.client.room_send.assert_awaited_once()
+
 
 class TestHandleScriptureCommandSendFailure:
     """handle_scripture_command must not log success when Matrix rejects a send."""
@@ -226,36 +272,23 @@ class TestHandleScriptureCommandSendFailure:
         assert "m.room.message" in kinds  # passage attempt happened
 
     @pytest.mark.asyncio
-    async def test_rate_limit_exhaustion_notice_mentions_retry(self, monkeypatch):
-        from nio.responses import ErrorResponse
-
-        limited = ErrorResponse("slow down", status_code="M_LIMIT_EXCEEDED")
-        bot = BibleBot(config={"matrix_room_ids": ["!room:x"]}, client=MagicMock())
-        # Sequence: reaction fails, 4 passage attempts rate-limited, then the
-        # notice finally succeeds on its own send.
-        bot.client.room_send = AsyncMock(
-            side_effect=[limited, limited, limited, limited, limited, MagicMock()]
-        )
+    async def test_rate_limit_exhaustion_does_not_send_notice(self, monkeypatch):
+        limited = _error("M_LIMIT_EXCEEDED")
+        bot = self._bot_with_failing_send(limited)
         monkeypatch.setattr(
             "biblebot.bot.get_bible_text",
             AsyncMock(return_value=("For God so loved the world", "John 3:16")),
         )
-        # Keep the retry path real while collapsing backoff to an event-loop yield.
         monkeypatch.setattr(
             "biblebot.bot.response_retry_delay_seconds", lambda *_args, **_kwargs: 0.0
         )
 
         await bot.handle_scripture_command("!room:x", "John 3:16", None, self._event())
 
-        calls = bot.client.room_send.await_args_list
-        # 5 failed passage/reaction sends + 1 notice that got through
-        assert len(calls) == 6
-        notice_bodies = [
-            c.args[2]["body"]
-            for c in calls[1:]
-            if c.args[1] == "m.room.message" and "rate-limited" in c.args[2]["body"]
-        ]
-        assert notice_bodies, "expected a delivered rate-limited notice"
+        assert (
+            bot.client.room_send.await_count == 5
+        )  # reaction, initial send, 3 retries
+        bot._send_error_message.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_transport_failure_reports_delivery_not_lookup(self, monkeypatch):

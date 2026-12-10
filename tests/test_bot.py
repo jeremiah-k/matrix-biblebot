@@ -1857,7 +1857,9 @@ class TestMainFunction:
         """Legacy token startup uses the normalized configuration and environment overrides."""
         expected_login = ("https://nested.example.org", "@nested:example.org")
         sample_config["matrix"].update(
-            homeserver=expected_login[0], user=expected_login[1], e2ee={"enabled": False}
+            homeserver=expected_login[0],
+            user=expected_login[1],
+            e2ee={"enabled": False},
         )
         sample_config.update(
             matrix_homeserver="https://legacy.example.org",
@@ -1912,6 +1914,9 @@ class TestMainFunction:
                 await bot.main("test_config.yaml")
 
                 assert mock_client_class.call_args.args == expected_login
+                client_config = bot.AsyncClientConfig.call_args.kwargs
+                assert client_config["max_limit_exceeded"] == 0
+                assert client_config["max_timeouts"] == 0
                 assert mock_client.access_token == TEST_ACCESS_TOKEN
                 mock_bot.start.assert_awaited_once()
 

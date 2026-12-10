@@ -5,6 +5,7 @@ from typing import Final
 __all__ = [
     "DEFAULT_RETRY_AFTER_MS",
     "LOGIN_TIMEOUT_SEC",
+    "MATRIX_DELIVERY_TIMEOUT_SEC",
     "MATRIX_DEVICE_NAME",
     "MAX_RATE_LIMIT_RETRIES",
     "MIN_PRACTICAL_CHUNK_SIZE",
@@ -12,7 +13,8 @@ __all__ = [
 ]
 
 MIN_PRACTICAL_CHUNK_SIZE: Final[int] = 8  # Minimum reasonable chunk size for splitting
-MAX_RATE_LIMIT_RETRIES: Final[int] = 3  # Maximum number of rate limit retries
+MAX_RATE_LIMIT_RETRIES: Final[int] = 3  # Shared across a multi-part delivery
+MATRIX_DELIVERY_TIMEOUT_SEC: Final[int] = 30
 DEFAULT_RETRY_AFTER_MS: Final[int] = 1000  # Default retry delay in milliseconds
 
 

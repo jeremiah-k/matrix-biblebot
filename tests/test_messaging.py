@@ -134,3 +134,31 @@ def test_invalid_retry_hint_uses_positive_default(hint):
         _fake_error_response(retry_after_ms=hint), attempt=0, rng=lambda *_: 1
     )
     assert delay == 1.0
+
+
+def test_rate_limit_can_come_from_http_status_without_matrix_error_code():
+    response = _fake_error_response()
+    response.transport_response = MagicMock(status=429)
+    assert is_rate_limit_response(response)
+
+
+def test_retry_jitter_never_sends_before_the_server_hint():
+    delay = response_retry_delay_seconds(
+        _fake_error_response(retry_after_ms=2000), attempt=0, rng=lambda low, high: low
+    )
+    assert delay == 2
+
+
+def test_http_retry_after_honors_longer_delay_than_legacy_matrix_hint():
+    response = _fake_error_response(retry_after_ms=2_000)
+    response.transport_response = MagicMock(headers={"Retry-After": "45"})
+    assert response_retry_delay_seconds(response, attempt=0, rng=lambda *args: 1) == 45
+
+
+def test_http_retry_after_accepts_http_dates(monkeypatch):
+    response = _fake_error_response()
+    response.transport_response = MagicMock(
+        headers={"Retry-After": "Thu, 01 Jan 1970 00:01:00 GMT"}
+    )
+    monkeypatch.setattr("biblebot.messaging.time.time", lambda: 0)
+    assert response_retry_delay_seconds(response, attempt=0, rng=lambda *args: 1) == 60

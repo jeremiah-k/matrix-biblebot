@@ -22,6 +22,7 @@ import os
 import time
 from typing import Any, Mapping
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 import aiohttp
 from dotenv import load_dotenv
@@ -59,6 +60,8 @@ from biblebot.constants.config import (
 )
 from biblebot.constants.logging import LOGGER_NIO
 from biblebot.constants.matrix import (
+    DEFAULT_RETRY_AFTER_MS,
+    MATRIX_DELIVERY_TIMEOUT_SEC,
     MAX_RATE_LIMIT_RETRIES,
     MIN_PRACTICAL_CHUNK_SIZE,
     SYNC_TIMEOUT_MS,
@@ -550,7 +553,15 @@ class BibleBot:
                 # We'll log and continue, as sync_forever might recover.
 
         logger.info("Starting bot event processing loop...")
-        await self.client.sync_forever(timeout=SYNC_TIMEOUT_MS)  # Sync every 30 seconds
+        while True:
+            try:
+                await self.client.sync_forever(
+                    timeout=SYNC_TIMEOUT_MS, loop_sleep_time=DEFAULT_RETRY_AFTER_MS
+                )
+                return
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as exc:
+                logger.warning("Matrix sync connection interrupted: %s", exc)
+                await asyncio.sleep(DEFAULT_RETRY_AFTER_MS / 1000)
 
     async def close(self):
         """
@@ -672,6 +683,11 @@ class BibleBot:
                 f"Not posting delivery-failure notice to forbidden room {room_id}"
             )
             return
+        if kind == "rate_limited":
+            logger.warning(
+                "Skipping delivery-failure notice to rate-limited room %s", room_id
+            )
+            return
         await self._send_error_message(room_id, send_failure_notice(kind))
 
     async def _send_error_message(self, room_id: str, message: str):
@@ -773,7 +789,7 @@ class BibleBot:
         """
         Send multiple message parts to a Matrix room, appending the provided Bible reference and MESSAGE_SUFFIX only to the final part.
 
-        Each text part is formatted for plain and HTML display via _format_text_for_display. If a reference is given, the last part is suffixed with " - {reference}{MESSAGE_SUFFIX}"; otherwise the last part ends with MESSAGE_SUFFIX. Sends messages using the bot's Matrix client. Because nio's room_send returns ErrorResponse objects rather than raising, each response is inspected: transient 429 (rate-limited) responses are retried with exponential backoff and jitter up to MAX_RATE_LIMIT_RETRIES; any other ErrorResponse or transport failure stops the send.
+        Each text part is formatted for plain and HTML display via _format_text_for_display. If a reference is given, the last part is suffixed with " - {reference}{MESSAGE_SUFFIX}"; otherwise the last part ends with MESSAGE_SUFFIX. Sends messages using the bot's Matrix client. Because nio's room_send returns ErrorResponse objects rather than raising, each response is inspected: transient 429 (rate-limited) responses are retried with exponential backoff and jitter within one retry count and deadline shared by all parts. A retry keeps the part's transaction ID.
 
         Parameters:
             room_id (str): Target Matrix room ID.
@@ -786,6 +802,9 @@ class BibleBot:
         Raises:
             MessageSendError: If the underlying transport fails (aiohttp.ClientError) or the client raises a nio protocol/transport error (e.g. LocalProtocolError when not logged in).
         """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + MATRIX_DELIVERY_TIMEOUT_SEC
+        retries_left = MAX_RATE_LIMIT_RETRIES
         for i, text_part in enumerate(text_parts):
             # Format the text part
             formatted_text, html_text = self._format_text_for_display(text_part)
@@ -806,19 +825,20 @@ class BibleBot:
                 "formatted_body": formatted_body,
             }
 
-            # Send with enhanced rate limit handling: inspect the returned
-            # response (nio returns ErrorResponse instead of raising) and
-            # retry only transient 429 rate-limit responses.
-            retries_left = MAX_RATE_LIMIT_RETRIES
+            transaction_id = str(uuid4())
             attempt = 0
             while True:
                 try:
-                    response = await self.client.room_send(
-                        room_id,
-                        "m.room.message",
-                        content,
-                        ignore_unverified_devices=True,
-                    )
+                    if loop.time() >= deadline:
+                        raise TimeoutError("Passage delivery deadline expired")
+                    async with asyncio.timeout_at(deadline):
+                        response = await self.client.room_send(
+                            room_id,
+                            "m.room.message",
+                            content,
+                            tx_id=transaction_id,
+                            ignore_unverified_devices=True,
+                        )
                 except (
                     aiohttp.ClientError,
                     asyncio.TimeoutError,
@@ -829,19 +849,20 @@ class BibleBot:
                     raise MessageSendError(
                         f"Transport error sending message to {room_id}: {e}"
                     ) from e
-                if response is None or not is_error_response(response):
-                    break  # Success
-                if retries_left > 0 and is_rate_limit_response(response):
-                    delay = response_retry_delay_seconds(response, attempt=attempt)
+                if not is_error_response(response):
+                    break
+                if not retries_left or not is_rate_limit_response(response):
+                    return response
+                delay = response_retry_delay_seconds(response, attempt=attempt)
+                if delay >= deadline - loop.time():
                     logger.warning(
-                        f"Rate limited; backing off for {delay:.1f}s "
-                        f"(attempt {attempt + 1}/{MAX_RATE_LIMIT_RETRIES})"
+                        "Matrix retry delay exceeds the passage delivery deadline"
                     )
-                    await asyncio.sleep(delay)
-                    retries_left -= 1
-                    attempt += 1
-                    continue
-                return response
+                    return response
+                logger.warning("Rate limited; backing off for %.1fs", delay)
+                await asyncio.sleep(delay)
+                retries_left -= 1
+                attempt += 1
 
     async def handle_scripture_command(self, room_id, passage, translation, event):
         """
@@ -1048,7 +1069,10 @@ async def main(
 
     # Create AsyncClient with optional E2EE store
     client_config = AsyncClientConfig(
-        store_sync_tokens=True, encryption_enabled=e2ee_enabled
+        store_sync_tokens=True,
+        encryption_enabled=e2ee_enabled,
+        max_limit_exceeded=0,
+        max_timeouts=0,
     )
 
     logger.info("Creating AsyncClient")

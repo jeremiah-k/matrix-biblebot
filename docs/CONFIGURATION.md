@@ -75,6 +75,11 @@ matrix:
 - In Element: Room Settings → Advanced → Internal room ID
 - In other clients: Check room details or developer tools
 
+BibleBot allows up to three rate-limit retries within a 30-second delivery
+deadline shared by all parts of a passage. It keeps the same Matrix transaction
+ID when retrying a part and stops delivery if the homeserver's requested wait
+would exceed the deadline.
+
 ### End-to-End Encryption (E2EE)
 
 BibleBot supports optional Matrix End-to-End Encryption for encrypted rooms. E2EE is disabled by default.
