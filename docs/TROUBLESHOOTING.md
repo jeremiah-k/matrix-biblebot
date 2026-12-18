@@ -138,6 +138,9 @@ biblebot --log-level debug
 
 Include the BibleBot version, installation method, Python/platform details,
 steps to reproduce, and relevant logs in a
-[GitHub issue](https://github.com/jeremiah-k/matrix-biblebot/issues). Remove
-passwords, access tokens, API keys, and private message contents. Review the
-existing issues and check whether an available release addresses the problem.
+[GitHub issue](https://github.com/jeremiah-k/matrix-biblebot/issues).
+
+Remove passwords, access tokens, API keys, and private message contents.
+
+Review the existing issues and check whether an available release addresses
+the problem.
