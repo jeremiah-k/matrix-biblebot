@@ -708,7 +708,11 @@ async def interactive_login(
                 error_message = resp.message.lower()
 
                 # Provide user-friendly error messages based on the error
-                errcode = getattr(resp, "errcode", None) or getattr(resp, "code", None)
+                errcode = (
+                    getattr(resp, "errcode", None)
+                    or getattr(resp, "code", None)
+                    or getattr(resp, "status_code", None)
+                )
                 if (
                     errcode == "M_LIMIT_EXCEEDED"
                     or "limit" in error_message
