@@ -3,7 +3,9 @@
 
 import json
 import os
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import nio
 import pytest
@@ -721,6 +723,188 @@ class TestInteractiveLogin:
                 assert call_kwargs.get("device_id") == "existing_device"
                 mock_save_creds.assert_called_once()
                 assert mock_client.close.call_count >= 1
+
+    async def _login_with_error_stub(self, temp_config_dir, stub):
+        """Run one offline interactive_login against a stubbed error response.
+
+        Patches the standard offline seams (credentials, discovery, client,
+        prompts, E2EE probe, logging, sleep), runs interactive_login once,
+        and returns every mock so cases assert only what differs.
+        """
+        mocks = SimpleNamespace(
+            input=Mock(
+                side_effect=["https://matrix.invalid", "@synthetic-user:invalid"]
+            ),
+            getpass=Mock(return_value="synthetic-password"),
+            save_credentials=MagicMock(),
+            client=AsyncMock(),
+            logger=MagicMock(),
+            sleep=AsyncMock(),
+        )
+        with ExitStack() as stack:
+            stack.enter_context(patch("builtins.input", mocks.input))
+            stack.enter_context(patch("getpass.getpass", mocks.getpass))
+            stack.enter_context(
+                patch.object(auth, "load_credentials", return_value=None)
+            )
+            stack.enter_context(
+                patch.object(auth, "save_credentials", mocks.save_credentials)
+            )
+            stack.enter_context(
+                patch.object(
+                    auth,
+                    "discover_homeserver",
+                    new=AsyncMock(return_value="https://matrix.invalid"),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    auth, "get_store_dir", return_value=temp_config_dir / "store"
+                )
+            )
+            client_class = stack.enter_context(patch("biblebot.auth.AsyncClient"))
+            client_class.return_value = mocks.client
+            mocks.client.login.return_value = stub
+            stack.enter_context(patch("importlib.util.find_spec", return_value=None))
+            stack.enter_context(patch("biblebot.auth.logger", mocks.logger))
+            stack.enter_context(patch("asyncio.sleep", mocks.sleep))
+            mocks.result = await auth.interactive_login()
+        return mocks
+
+    def _assert_common_failure(self, mocks):
+        """Assert the offline invariants shared by every opaque-error case."""
+        assert mocks.result is False
+        mocks.client.login.assert_awaited_once()
+        assert mocks.client.close.await_count >= 1
+        mocks.save_credentials.assert_not_called()
+        mocks.sleep.assert_not_awaited()
+        logged = " ".join(str(call) for call in mocks.logger.mock_calls)
+        assert "synthetic-password" not in logged
+        return logged
+
+    @pytest.mark.asyncio
+    async def test_interactive_login_opaque_forbidden_status_code(
+        self, temp_config_dir
+    ):
+        """Test bare M_FORBIDDEN status_code yields invalid-credentials guidance."""
+        stub = SimpleNamespace(message="opaque refusal", status_code="M_FORBIDDEN")
+        assert not hasattr(stub, "errcode") and not hasattr(stub, "code")
+
+        mocks = await self._login_with_error_stub(temp_config_dir, stub)
+        logged = self._assert_common_failure(mocks)
+
+        assert "Invalid username or password" in logged
+        assert "Status code: M_FORBIDDEN" in logged
+        assert "Too many login attempts" not in logged
+        assert "Server requests waiting" not in logged
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("retry_after_ms", "expect_wait_line"),
+        [
+            (60000, True),
+            (None, False),
+        ],
+    )
+    async def test_interactive_login_opaque_rate_limit_status_code_logs_wait(
+        self, temp_config_dir, retry_after_ms, expect_wait_line
+    ):
+        """Test bare M_LIMIT_EXCEEDED status_code yields rate-limit guidance."""
+        stub_kwargs = {"message": "opaque throttle", "status_code": "M_LIMIT_EXCEEDED"}
+        if retry_after_ms is not None:
+            stub_kwargs["retry_after_ms"] = retry_after_ms
+        stub = SimpleNamespace(**stub_kwargs)
+        assert not hasattr(stub, "errcode") and not hasattr(stub, "code")
+
+        mocks = await self._login_with_error_stub(temp_config_dir, stub)
+        logged = self._assert_common_failure(mocks)
+
+        assert "Too many login attempts" in logged
+        assert ("Server requests waiting" in logged) == expect_wait_line
+        assert "Invalid username or password" not in logged
+
+    @pytest.mark.asyncio
+    # Conflicting status_code proves legacy errcode/code win over status_code.
+    @pytest.mark.parametrize(
+        ("stub_kwargs", "expected_guidance", "rejected_guidance"),
+        [
+            (
+                {
+                    "message": "opaque",
+                    "errcode": "M_FORBIDDEN",
+                    "status_code": "M_LIMIT_EXCEEDED",
+                },
+                "Invalid username or password",
+                "Too many login attempts",
+            ),
+            (
+                {
+                    "message": "opaque",
+                    "code": "M_LIMIT_EXCEEDED",
+                    "status_code": "M_FORBIDDEN",
+                },
+                "Too many login attempts",
+                "Invalid username or password",
+            ),
+        ],
+    )
+    async def test_interactive_login_legacy_errcode_and_code_precedence(
+        self, temp_config_dir, stub_kwargs, expected_guidance, rejected_guidance
+    ):
+        """Test legacy errcode/code attributes still take precedence."""
+        stub = SimpleNamespace(**stub_kwargs)
+
+        mocks = await self._login_with_error_stub(temp_config_dir, stub)
+        logged = self._assert_common_failure(mocks)
+
+        assert expected_guidance in logged
+        assert rejected_guidance not in logged
+        assert "Server requests waiting" not in logged
+
+    @pytest.mark.asyncio
+    async def test_interactive_login_message_fallback_with_numeric_status(
+        self, temp_config_dir
+    ):
+        """Test numeric 429 status_code falls back to message-based guidance."""
+        stub = SimpleNamespace(message="Too many requests", status_code=429)
+
+        mocks = await self._login_with_error_stub(temp_config_dir, stub)
+        logged = self._assert_common_failure(mocks)
+
+        assert "Too many login attempts" in logged
+        assert "Status code: 429" in logged
+        assert "Server requests waiting" not in logged
+        assert "Invalid username or password" not in logged
+
+    @pytest.mark.asyncio
+    async def test_interactive_login_numeric_status_stays_generic_without_new_logging(
+        self, temp_config_dir
+    ):
+        """Test numeric 403 status_code keeps generic failure guidance."""
+        stub = SimpleNamespace(message="opaque failure", status_code=403)
+
+        mocks = await self._login_with_error_stub(temp_config_dir, stub)
+        logged = self._assert_common_failure(mocks)
+
+        assert "Login failed: opaque failure" in logged
+        assert "Status code: 403" in logged
+        assert "Invalid username or password" not in logged
+        assert "Too many login attempts" not in logged
+        assert "Server requests waiting" not in logged
+        assert "User not found" not in logged
+
+        # Exact failure diagnostic sequence: legacy response line through
+        # status, in order, with no other logger call between or after
+        # (login preamble before the first failure line is not pinned).
+        expected_failure = [
+            call.error(f"Login failed: {stub!r}"),
+            call.error("Error message: opaque failure"),
+            call.error("❌ Login failed: opaque failure"),
+            call.error("Status code: 403"),
+        ]
+        logger_calls = mocks.logger.mock_calls
+        first_failure = logger_calls.index(expected_failure[0])
+        assert logger_calls[first_failure:] == expected_failure
 
 
 class TestInteractiveLogout:
